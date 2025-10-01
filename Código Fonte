@@ -1,0 +1,549 @@
+"""
+Sistema de Monitoramento de Preços Online
+Trabalho de Conclusão de Curso - Ciência da Computação
+Universidade Paulista - 2025
+"""
+
+# ============================================================================
+# requirements.txt
+# ============================================================================
+"""
+Flask==2.3.3
+Flask-SQLAlchemy==3.0.5
+Flask-CORS==4.0.0
+Flask-Caching==2.0.2
+requests==2.31.0
+beautifulsoup4==4.12.2
+selenium==4.12.0
+lxml==4.9.3
+pandas==2.1.0
+numpy==1.24.3
+scikit-learn==1.3.0
+prophet==1.1.4
+redis==5.0.0
+celery==5.3.1
+python-decouple==3.8
+gunicorn==21.2.0
+pytest==7.4.0
+pytest-cov==4.1.0
+"""
+
+# ============================================================================
+# config/base.py - Configurações Base
+# ============================================================================
+import os
+from decouple import config
+
+class Config:
+    """Configurações base da aplicação"""
+    
+    # Flask
+    SECRET_KEY = config('SECRET_KEY', default='dev-secret-key-change-in-production')
+    DEBUG = False
+    TESTING = False
+    
+    # Database
+    SQLALCHEMY_DATABASE_URI = config(
+        'DATABASE_URL', 
+        default='sqlite:///price_monitor.db'
+    )
+    SQLALCHEMY_TRACK_MODIFICATIONS = False
+    SQLALCHEMY_ENGINE_OPTIONS = {
+        'pool_size': 10,
+        'pool_recycle': 3600,
+        'pool_pre_ping': True
+    }
+    
+    # Redis Cache
+    CACHE_TYPE = 'redis'
+    CACHE_REDIS_URL = config('REDIS_URL', default='redis://localhost:6379/0')
+    CACHE_DEFAULT_TIMEOUT = 300
+    
+    # Celery
+    CELERY_BROKER_URL = config('CELERY_BROKER_URL', default='redis://localhost:6379/1')
+    CELERY_RESULT_BACKEND = config('CELERY_RESULT_BACKEND', default='redis://localhost:6379/2')
+    
+    # Scraping
+    SCRAPING_USER_AGENTS = [
+        'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36',
+        'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36',
+        'Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36'
+    ]
+    SCRAPING_DELAY_MIN = 1.5
+    SCRAPING_DELAY_MAX = 3.5
+    SCRAPING_TIMEOUT = 10
+    SCRAPING_MAX_RETRIES = 3
+    
+    # CORS
+    CORS_ORIGINS = config('CORS_ORIGINS', default='*')
+
+class DevelopmentConfig(Config):
+    """Configurações de desenvolvimento"""
+    DEBUG = True
+    SQLALCHEMY_ECHO = True
+
+class ProductionConfig(Config):
+    """Configurações de produção"""
+    DEBUG = False
+
+class TestingConfig(Config):
+    """Configurações de testes"""
+    TESTING = True
+    SQLALCHEMY_DATABASE_URI = 'sqlite:///:memory:'
+
+# ============================================================================
+# app/models/product.py - Modelos de Dados
+# ============================================================================
+from datetime import datetime
+from decimal import Decimal
+from flask_sqlalchemy import SQLAlchemy
+from sqlalchemy.dialects.postgresql import JSON
+
+db = SQLAlchemy()
+
+class Product(db.Model):
+    """Modelo de produto"""
+    _tablename_ = 'products'
+    
+    id = db.Column(db.Integer, primary_key=True)
+    name = db.Column(db.String(200), nullable=False, index=True)
+    category = db.Column(db.String(50), nullable=False, index=True)
+    brand = db.Column(db.String(100), index=True)
+    model = db.Column(db.String(100))
+    ean_code = db.Column(db.String(13), unique=True, index=True)
+    specifications = db.Column(JSON)
+    
+    # Relacionamentos
+    prices = db.relationship('Price', back_populates='product', lazy='dynamic')
+    alerts = db.relationship('Alert', back_populates='product', lazy='dynamic')
+    
+    # Timestamps
+    created_at = db.Column(db.DateTime, default=datetime.utcnow)
+    updated_at = db.Column(db.DateTime, default=datetime.utcnow, onupdate=datetime.utcnow)
+    
+    def _repr_(self):
+        return f'<Product {self.name}>'
+    
+    def to_dict(self):
+        """Serializa produto para dicionário"""
+        return {
+            'id': self.id,
+            'name': self.name,
+            'category': self.category,
+            'brand': self.brand,
+            'model': self.model,
+            'ean_code': self.ean_code,
+            'specifications': self.specifications,
+            'created_at': self.created_at.isoformat(),
+            'updated_at': self.updated_at.isoformat()
+        }
+
+class Store(db.Model):
+    """Modelo de loja"""
+    _tablename_ = 'stores'
+    
+    id = db.Column(db.Integer, primary_key=True)
+    name = db.Column(db.String(100), nullable=False)
+    domain = db.Column(db.String(200), unique=True, nullable=False)
+    scraping_config = db.Column(JSON)
+    is_active = db.Column(db.Boolean, default=True)
+    last_scrape_at = db.Column(db.DateTime)
+    
+    # Relacionamentos
+    prices = db.relationship('Price', back_populates='store', lazy='dynamic')
+    
+    created_at = db.Column(db.DateTime, default=datetime.utcnow)
+    updated_at = db.Column(db.DateTime, default=datetime.utcnow, onupdate=datetime.utcnow)
+    
+    def _repr_(self):
+        return f'<Store {self.name}>'
+
+class Price(db.Model):
+    """Modelo de preço histórico"""
+    _tablename_ = 'prices'
+    _table_args_ = (
+        db.Index('idx_product_timestamp', 'product_id', 'timestamp'),
+    )
+    
+    id = db.Column(db.Integer, primary_key=True)
+    product_id = db.Column(db.Integer, db.ForeignKey('products.id'), nullable=False)
+    store_id = db.Column(db.Integer, db.ForeignKey('stores.id'), nullable=False)
+    value = db.Column(db.Numeric(10, 2), nullable=False)
+    in_stock = db.Column(db.Boolean, default=True)
+    url = db.Column(db.String(500))
+    scraping_metadata = db.Column(JSON)
+    timestamp = db.Column(db.DateTime, default=datetime.utcnow, index=True)
+    
+    # Relacionamentos
+    product = db.relationship('Product', back_populates='prices')
+    store = db.relationship('Store', back_populates='prices')
+    
+    def _repr_(self):
+        return f'<Price {self.value} for Product {self.product_id}>'
+    
+    def to_dict(self):
+        """Serializa preço para dicionário"""
+        return {
+            'id': self.id,
+            'product_id': self.product_id,
+            'store_id': self.store_id,
+            'store_name': self.store.name if self.store else None,
+            'value': float(self.value),
+            'in_stock': self.in_stock,
+            'url': self.url,
+            'timestamp': self.timestamp.isoformat()
+        }
+
+class Alert(db.Model):
+    """Modelo de alerta de preço"""
+    _tablename_ = 'alerts'
+    
+    id = db.Column(db.Integer, primary_key=True)
+    product_id = db.Column(db.Integer, db.ForeignKey('products.id'), nullable=False)
+    user_email = db.Column(db.String(200), nullable=False, index=True)
+    condition = db.Column(db.String(500), nullable=False)
+    threshold_price = db.Column(db.Numeric(10, 2))
+    is_active = db.Column(db.Boolean, default=True)
+    last_triggered_at = db.Column(db.DateTime)
+    trigger_count = db.Column(db.Integer, default=0)
+    
+    # Relacionamentos
+    product = db.relationship('Product', back_populates='alerts')
+    
+    created_at = db.Column(db.DateTime, default=datetime.utcnow)
+    updated_at = db.Column(db.DateTime, default=datetime.utcnow, onupdate=datetime.utcnow)
+    
+    def _repr_(self):
+        return f'<Alert {self.id} for Product {self.product_id}>'
+
+# ============================================================================
+# app/scrapers/base.py - Scraper Base
+# ============================================================================
+from abc import ABC, abstractmethod
+import requests
+import time
+import random
+import logging
+from bs4 import BeautifulSoup
+from decimal import Decimal
+from typing import Dict, Optional
+
+logger = logging.getLogger(_name_)
+
+class BaseScraper(ABC):
+    """Classe base para scrapers"""
+    
+    def _init_(self, config):
+        self.config = config
+        self.session = requests.Session()
+        self.session.headers.update({
+            'Accept': 'text/html,application/xhtml+xml,application/xml;q=0.9,/;q=0.8',
+            'Accept-Language': 'pt-BR,pt;q=0.9,en-US;q=0.8,en;q=0.7',
+            'Accept-Encoding': 'gzip, deflate, br',
+            'Connection': 'keep-alive',
+            'Upgrade-Insecure-Requests': '1'
+        })
+    
+    def get_page(self, url: str, retries: int = 3) -> Optional[str]:
+        """Obtém HTML de página com retry logic"""
+        for attempt in range(retries):
+            try:
+                # Rotaciona User-Agent
+                user_agent = random.choice(self.config.SCRAPING_USER_AGENTS)
+                self.session.headers['User-Agent'] = user_agent
+                
+                # Delay aleatório
+                delay = random.uniform(
+                    self.config.SCRAPING_DELAY_MIN,
+                    self.config.SCRAPING_DELAY_MAX
+                )
+                time.sleep(delay)
+                
+                # Requisição
+                response = self.session.get(
+                    url,
+                    timeout=self.config.SCRAPING_TIMEOUT
+                )
+                response.raise_for_status()
+                
+                return response.text
+                
+            except requests.RequestException as e:
+                logger.warning(f"Attempt {attempt + 1} failed for {url}: {e}")
+                if attempt == retries - 1:
+                    logger.error(f"All retries failed for {url}")
+                    return None
+                time.sleep(2 ** attempt)  # Exponential backoff
+        
+        return None
+    
+    def parse_price(self, price_str: str) -> Optional[Decimal]:
+        """Parse string de preço para Decimal"""
+        if not price_str:
+            return None
+        
+        try:
+            # Remove caracteres não numéricos exceto vírgula e ponto
+            cleaned = ''.join(c for c in price_str if c.isdigit() or c in '.,')
+            
+            # Trata formato brasileiro (1.234,56)
+            if ',' in cleaned and '.' in cleaned:
+                cleaned = cleaned.replace('.', '').replace(',', '.')
+            elif ',' in cleaned:
+                cleaned = cleaned.replace(',', '.')
+            
+            return Decimal(cleaned)
+        except Exception as e:
+            logger.error(f"Failed to parse price '{price_str}': {e}")
+            return None
+    
+    @abstractmethod
+    def extract_product_data(self, url: str) -> Optional[Dict]:
+        """Extrai dados de produto - deve ser implementado por subclasses"""
+        pass
+
+# ============================================================================
+# app/scrapers/mercadolivre.py - Scraper Mercado Livre
+# ============================================================================
+class MercadoLivreScraper(BaseScraper):
+    """Scraper específico para Mercado Livre"""
+    
+    def extract_product_data(self, url: str) -> Optional[Dict]:
+        """Extrai dados de produto do Mercado Livre"""
+        html = self.get_page(url)
+        if not html:
+            return None
+        
+        try:
+            soup = BeautifulSoup(html, 'lxml')
+            
+            # Extrai nome
+            name_elem = soup.select_one('h1.ui-pdp-title')
+            name = name_elem.text.strip() if name_elem else None
+            
+            # Extrai preço
+            price_elem = soup.select_one('span.andes-money-amount__fraction')
+            price = self.parse_price(price_elem.text) if price_elem else None
+            
+            # Extrai disponibilidade
+            stock_elem = soup.select_one('span.ui-pdp-buybox_quantity_available')
+            in_stock = bool(stock_elem)
+            
+            # Extrai especificações
+            specs = {}
+            spec_table = soup.select('table.andes-table tr')
+            for row in spec_table:
+                cells = row.find_all('td')
+                if len(cells) == 2:
+                    key = cells[0].text.strip()
+                    value = cells[1].text.strip()
+                    specs[key] = value
+            
+            return {
+                'name': name,
+                'price': price,
+                'in_stock': in_stock,
+                'url': url,
+                'specifications': specs,
+                'store': 'Mercado Livre'
+            }
+            
+        except Exception as e:
+            logger.error(f"Error parsing Mercado Livre page {url}: {e}")
+            return None
+
+# ============================================================================
+# app/scrapers/factory.py - Factory de Scrapers
+# ============================================================================
+from urllib.parse import urlparse
+
+class ScraperFactory:
+    """Factory para criar scrapers apropriados"""
+    
+    def _init_(self, config):
+        self.config = config
+        self.scrapers = {
+            'mercadolivre.com.br': MercadoLivreScraper,
+            # Adicionar outros scrapers aqui
+        }
+    
+    def create_scraper(self, url: str):
+        """Cria scraper apropriado baseado no domínio da URL"""
+        domain = urlparse(url).netloc
+        
+        # Remove www. se presente
+        domain = domain.replace('www.', '')
+        
+        scraper_class = self.scrapers.get(domain)
+        if not scraper_class:
+            raise ValueError(f"No scraper available for domain: {domain}")
+        
+        return scraper_class(self.config)
+
+# ============================================================================
+# app/services/price_service.py - Serviço de Preços
+# ============================================================================
+from sqlalchemy import func
+from datetime import datetime, timedelta
+
+class PriceService:
+    """Serviço para operações relacionadas a preços"""
+    
+    @staticmethod
+    def get_current_prices(product_id: int):
+        """Obtém preços atuais de todas as lojas"""
+        # Subquery para última timestamp de cada loja
+        latest = db.session.query(
+            Price.store_id,
+            func.max(Price.timestamp).label('max_timestamp')
+        ).filter(
+            Price.product_id == product_id
+        ).group_by(Price.store_id).subquery()
+        
+        # Query principal
+        prices = db.session.query(Price).join(
+            latest,
+            db.and_(
+                Price.store_id == latest.c.store_id,
+                Price.timestamp == latest.c.max_timestamp
+            )
+        ).filter(Price.product_id == product_id).all()
+        
+        return [p.to_dict() for p in prices]
+    
+    @staticmethod
+    def get_price_history(product_id: int, days: int = 30):
+        """Obtém histórico de preços"""
+        cutoff_date = datetime.utcnow() - timedelta(days=days)
+        
+        prices = Price.query.filter(
+            Price.product_id == product_id,
+            Price.timestamp >= cutoff_date
+        ).order_by(Price.timestamp.asc()).all()
+        
+        return [p.to_dict() for p in prices]
+    
+    @staticmethod
+    def get_price_statistics(product_id: int, days: int = 30):
+        """Calcula estatísticas de preços"""
+        prices = PriceService.get_price_history(product_id, days)
+        
+        if not prices:
+            return None
+        
+        values = [float(p['value']) for p in prices]
+        
+        return {
+            'min': min(values),
+            'max': max(values),
+            'avg': sum(values) / len(values),
+            'median': sorted(values)[len(values) // 2],
+            'count': len(values)
+        }
+
+# ============================================================================
+# app/api/products.py - API de Produtos
+# ============================================================================
+from flask import Blueprint, request, jsonify
+from flask_caching import Cache
+
+bp = Blueprint('products', _name_, url_prefix='/api/v1/products')
+cache = Cache()
+
+@bp.route('/search', methods=['GET'])
+@cache.cached(timeout=300, query_string=True)
+def search_products():
+    """Busca produtos"""
+    query = request.args.get('q', '')
+    category = request.args.get('category')
+    brand = request.args.get('brand')
+    page = request.args.get('page', 1, type=int)
+    per_page = request.args.get('per_page', 24, type=int)
+    
+    # Query base
+    products_query = Product.query
+    
+    # Filtros
+    if query:
+        products_query = products_query.filter(
+            Product.name.ilike(f'%{query}%')
+        )
+    if category:
+        products_query = products_query.filter(Product.category == category)
+    if brand:
+        products_query = products_query.filter(Product.brand == brand)
+    
+    # Paginação
+    pagination = products_query.paginate(
+        page=page,
+        per_page=per_page,
+        error_out=False
+    )
+    
+    return jsonify({
+        'products': [p.to_dict() for p in pagination.items],
+        'total': pagination.total,
+        'page': page,
+        'per_page': per_page,
+        'pages': pagination.pages
+    })
+
+@bp.route('/<int:product_id>', methods=['GET'])
+@cache.cached(timeout=300)
+def get_product(product_id):
+    """Obtém detalhes de produto"""
+    product = Product.query.get_or_404(product_id)
+    
+    # Adiciona preços atuais e estatísticas
+    data = product.to_dict()
+    data['current_prices'] = PriceService.get_current_prices(product_id)
+    data['statistics'] = PriceService.get_price_statistics(product_id)
+    
+    return jsonify(data)
+
+@bp.route('/<int:product_id>/price-history', methods=['GET'])
+@cache.cached(timeout=300, query_string=True)
+def get_price_history(product_id):
+    """Obtém histórico de preços"""
+    days = request.args.get('days', 30, type=int)
+    history = PriceService.get_price_history(product_id, days)
+    
+    return jsonify({
+        'product_id': product_id,
+        'days': days,
+        'prices': history
+    })
+
+# ============================================================================
+# app/_init_.py - Inicialização da Aplicação
+# ============================================================================
+from flask import Flask
+from flask_cors import CORS
+from config.base import DevelopmentConfig
+
+def create_app(config_class=DevelopmentConfig):
+    """Factory de aplicação Flask"""
+    app = Flask(_name_)
+    app.config.from_object(config_class)
+    
+    # Inicializa extensões
+    db.init_app(app)
+    cache.init_app(app)
+    CORS(app)
+    
+    # Registra blueprints
+    from app.api import products
+    app.register_blueprint(products.bp)
+    
+    # Cria tabelas
+    with app.app_context():
+        db.create_all()
+    
+    return app
+
+# ============================================================================
+# run.py - Ponto de Entrada
+# ============================================================================
+if _name_ == '_main_':
+    app = create_app()
+    app.run(host='0.0.0.0', port=5000, debug=True)
